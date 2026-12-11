@@ -19,6 +19,9 @@ android {
   sourceSets {
     main {
       java.srcDirs += [
+        "${project.projectDir}/../nitrogen/generated/android/kotlin"
+      ]
+      kotlin.srcDirs += [
         // Nitrogen files
         "${project.projectDir}/../nitrogen/generated/android/kotlin"
       ]

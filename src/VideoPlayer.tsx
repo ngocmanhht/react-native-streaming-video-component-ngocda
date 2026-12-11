@@ -187,10 +187,12 @@ export const VideoPlayer: FC<VideoPlayerPublicProps> = ({
 
   // App lifecycle management (pause in background, resume when active)
   const wasPlayingBeforeBackground = useRef(false)
+  const isPausedRef = useRef(state.paused)
+  isPausedRef.current = state.paused
   useEffect(() => {
     const subscription = AppState.addEventListener('change', nextAppState => {
       if (nextAppState === 'background' || nextAppState === 'inactive') {
-        if (!state.paused) {
+        if (!isPausedRef.current) {
           wasPlayingBeforeBackground.current = true
           pause()
         }
@@ -204,7 +206,7 @@ export const VideoPlayer: FC<VideoPlayerPublicProps> = ({
     return () => {
       subscription.remove()
     }
-  }, [state.paused, pause, play])
+  }, [pause, play])
 
   // ── Ref Management ───────────────────────────────────────────────────────
   // We use a callback ref to ensure internalRef is always set (for useVideoPlayer logic)
@@ -230,24 +232,39 @@ export const VideoPlayer: FC<VideoPlayerPublicProps> = ({
   const [showZoomBadge, setShowZoomBadge] = useState(false)
   const [showShutterFlash, setShowShutterFlash] = useState(false)
   const zoomTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const shutterTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const seekTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const wasFullscreenRef = useRef(false)
   const pendingSeekAfterRemount = useRef<number | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (zoomTimeoutRef.current) clearTimeout(zoomTimeoutRef.current)
+      if (shutterTimeoutRef.current) clearTimeout(shutterTimeoutRef.current)
+      if (seekTimeoutRef.current) clearTimeout(seekTimeoutRef.current)
+    }
+  }, [])
 
   // ── Orientation Management ────────────────────────────────────────────────
   useEffect(() => {
+    let readyTimer: ReturnType<typeof setTimeout> | null = null
     if (Platform.OS === 'ios') {
       try {
         if (isFullscreen) {
+          wasFullscreenRef.current = true
           Orientation.unlockAllOrientations()
           Orientation.lockToLandscape()
 
-          setTimeout(() => {
+          readyTimer = setTimeout(() => {
             setReadyFullscreen(true)
           }, 500)
         } else {
           setReadyFullscreen(false)
-
-          Orientation.unlockAllOrientations()
-          Orientation.lockToPortrait()
+          if (wasFullscreenRef.current) {
+            wasFullscreenRef.current = false
+            Orientation.unlockAllOrientations()
+            Orientation.lockToPortrait()
+          }
         }
       } catch (e) {
         console.warn('Orientation error:', e)
@@ -255,14 +272,18 @@ export const VideoPlayer: FC<VideoPlayerPublicProps> = ({
     } else {
       // Android: Do not lock orientation physically to avoid rotating the entire MainActivity.
       if (isFullscreen) {
+        wasFullscreenRef.current = true
         setReadyFullscreen(true)
       } else {
+        wasFullscreenRef.current = false
         setReadyFullscreen(false)
       }
     }
 
     return () => {
-      if (Platform.OS === 'ios') {
+      if (readyTimer) clearTimeout(readyTimer)
+      if (Platform.OS === 'ios' && wasFullscreenRef.current) {
+        wasFullscreenRef.current = false
         try {
           Orientation.unlockAllOrientations()
           Orientation.lockToPortrait()
@@ -288,7 +309,8 @@ export const VideoPlayer: FC<VideoPlayerPublicProps> = ({
       if (!isLive && pendingSeekAfterRemount.current !== null && pendingSeekAfterRemount.current > 0) {
         const target = pendingSeekAfterRemount.current
         pendingSeekAfterRemount.current = null
-        setTimeout(() => {
+        if (seekTimeoutRef.current) clearTimeout(seekTimeoutRef.current)
+        seekTimeoutRef.current = setTimeout(() => {
           seekTo(target)
         }, 150)
       }
@@ -357,7 +379,8 @@ export const VideoPlayer: FC<VideoPlayerPublicProps> = ({
         onCapture={async () => {
           try {
             setShowShutterFlash(true)
-            setTimeout(() => {
+            if (shutterTimeoutRef.current) clearTimeout(shutterTimeoutRef.current)
+            shutterTimeoutRef.current = setTimeout(() => {
               setShowShutterFlash(false)
             }, 150)
             const path = await takeScreenshot()

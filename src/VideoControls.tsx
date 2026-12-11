@@ -149,7 +149,7 @@ function calcIconSizes(width: number, height: number): IconSizes {
   return {
     play: clamp(34 * scale, 14 * minScale, 52),
     seek: clamp(28 * scale, 12 * minScale, 42),
-    bottom: clamp(22 * scale, 16, 32),
+    bottom: clamp(22 * scale, 24 * minScale, 32),
     playBtn: clamp(64 * scale, 32 * minScale, 96),
     seekLabel: clamp(10 * scale, 7, 14),
     timeText: clamp(12 * scale, 8 * minScale, 16),
@@ -395,6 +395,9 @@ export const VideoControls: FC<VideoControlsProps> = ({
   useEffect(() => {
     if (state.playbackState === 'playing') {
       scheduleHide()
+    } else if (state.playbackState === 'buffering' && state.currentTime > 0 && !state.paused) {
+      // Do not force-show the controls overlay on brief mid-stream buffering ticks
+      return
     } else {
       if (hideTimer.current) clearTimeout(hideTimer.current)
       setVisible(true)
@@ -402,7 +405,7 @@ export const VideoControls: FC<VideoControlsProps> = ({
     return () => {
       if (hideTimer.current) clearTimeout(hideTimer.current)
     }
-  }, [state.playbackState, scheduleHide])
+  }, [state.playbackState, state.currentTime, state.paused, scheduleHide])
 
   const isLive = isLiveProp !== undefined ? isLiveProp : isLiveProtocol(streamProtocol, state.duration)
   const isRtsp = streamProtocol === 'rtsp'
@@ -436,15 +439,14 @@ export const VideoControls: FC<VideoControlsProps> = ({
   const FullscreenIcon = isFullscreen ? icons.exitFullscreen : icons.fullscreen
 
   // Dynamic hiding logic
-  const isCompactHeight = containerSize.height < 120
   const showSeek = containerSize.height > 180 && !isLive && isActive
   const showTime = containerSize.width > 260
-  const showBottomControls = containerSize.height > 50
+  const showBottomControls = containerSize.height > 100
   // Show volume and fullscreen only if enough width
-  const showVolume = containerSize.width > 200 && containerSize.height > 100
-  const showFullscreen = containerSize.width > 70 && showBottomControls
+  const showVolume = containerSize.width > 200 && showBottomControls
+  const showFullscreen = containerSize.width > 100 && showBottomControls
   const showCenterSeeks = containerSize.width > 180 && !isError
-  const showCamera = showCameraButton && containerSize.width > 120 && containerSize.height > 100
+  const showCamera = showCameraButton && containerSize.width > 120 && showBottomControls
 
   return (
     <Pressable
@@ -457,7 +459,7 @@ export const VideoControls: FC<VideoControlsProps> = ({
             style={[
               styles.topBar,
               {
-                paddingTop: safeTop + (isCompactHeight ? 4 : 10),
+                paddingTop: safeTop + 10,
                 paddingLeft: safeLeft + iconSizes.padding * 1.5,
                 paddingRight: safeRight + iconSizes.padding * 1.5,
               },
@@ -542,7 +544,7 @@ export const VideoControls: FC<VideoControlsProps> = ({
               {
                 paddingLeft: safeLeft + iconSizes.padding,
                 paddingRight: safeRight + iconSizes.padding,
-                paddingBottom: safeBottom + (isCompactHeight ? 4 : 10),
+                paddingBottom: safeBottom + 10,
               },
             ]}>
             {showSeek && (
@@ -556,7 +558,7 @@ export const VideoControls: FC<VideoControlsProps> = ({
 
             {showBottomControls && (
               <View style={styles.bottomControlsRow}>
-                {!isRtsp && containerSize.height > 100 && (
+                {!isRtsp && (
                   <Pressable
                     style={styles.iconBtn}
                     onPress={handlePlayPause}
@@ -577,7 +579,6 @@ export const VideoControls: FC<VideoControlsProps> = ({
                 {showFullscreen && (
                   <Pressable
                     style={styles.iconBtn}
-                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                     onPress={onToggleFullscreen}
                     accessibilityLabel="Toggle Fullscreen">
                     <FullscreenIcon size={iconSizes.bottom} color="#fff" />
@@ -698,7 +699,8 @@ const styles = StyleSheet.create({
   topBar: {
     alignItems: 'center',
     flexDirection: 'row',
-    paddingBottom: 2,
+    paddingBottom: 6,
+    paddingTop: 10,
   },
   verticalSlider: {
     height: 30,

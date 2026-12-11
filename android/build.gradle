@@ -10,12 +10,15 @@ buildscript {
 }
 
 apply plugin: "com.android.library"
-apply plugin: "kotlin-android"
+if (project.extensions.findByName("kotlin") == null) {
+    apply plugin: "kotlin-android"
+}
 apply plugin: "com.facebook.react"
 
 android {
     namespace "com.streamingvideongocda"
-    compileSdk 34
+    compileSdk rootProject.ext.has("compileSdkVersion") ? rootProject.ext.get("compileSdkVersion") : 37
+    ndkVersion rootProject.ext.has("ndkVersion") ? rootProject.ext.get("ndkVersion") : "27.1.12297006"
 
     defaultConfig {
         minSdk 24
@@ -51,9 +54,7 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
+    // kotlinOptions is handled by compileOptions in AGP 9+
 }
 
 repositories {

@@ -9,12 +9,6 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory
-import androidx.media3.exoplayer.hls.HlsMediaSource
-import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
-import androidx.media3.datasource.DefaultHttpDataSource
-import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import java.io.File
 import java.io.FileOutputStream
 import androidx.media3.common.VideoSize
@@ -57,8 +51,6 @@ class ExoPlayerBridge(private val context: Context) {
     var onBuffering: ((isBuffering: Boolean) -> Unit)? = null
     var onError: ((code: Int, message: String) -> Unit)? = null
     var onEnd: (() -> Unit)? = null
-    var onFirstFrameRendered: (() -> Unit)? = null
-    var hasRenderedVideoFrame: Boolean = false
 
     // Whether to loop playback
     var shouldRepeat: Boolean = false
@@ -83,19 +75,8 @@ class ExoPlayerBridge(private val context: Context) {
     private fun ensurePlayerCreated(): ExoPlayer {
         var p = player
         if (p == null) {
-            val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
-                .setBufferDurationsMs(
-                    /* minBufferMs = */ 1000,
-                    /* maxBufferMs = */ 5000,
-                    /* bufferForPlaybackMs = */ 500,
-                    /* bufferForPlaybackAfterRebufferMs = */ 1000
-                )
-                .setPrioritizeTimeOverSizeThresholds(true)
-                .build()
-
             p = ExoPlayer.Builder(context)
                 .setLooper(Looper.getMainLooper())
-                .setLoadControl(loadControl)
                 .build()
                 .apply {
                     setVideoTextureView(textureView)
@@ -121,10 +102,6 @@ class ExoPlayerBridge(private val context: Context) {
                                 else -> {}
                             }
                         }
-                        override fun onRenderedFirstFrame() {
-                            hasRenderedVideoFrame = true
-                            onFirstFrameRendered?.invoke()
-                        }
                         override fun onVideoSizeChanged(videoSize: VideoSize) {
                             videoWidth = videoSize.width
                             videoHeight = videoSize.height
@@ -142,45 +119,22 @@ class ExoPlayerBridge(private val context: Context) {
     }
 
     fun load(url: String, headers: Map<String, String>? = null) {
-        hasRenderedVideoFrame = false
         runOnMain {
             val p = ensurePlayerCreated()
             p.stop()
             p.clearMediaItems()
 
-            val mediaItem = if (isLive) {
-                val liveConfig = MediaItem.LiveConfiguration.Builder()
-                    .setTargetOffsetMs(2500L)
-                    .setMinPlaybackSpeed(0.97f)
-                    .setMaxPlaybackSpeed(1.03f)
-                    .build()
-                MediaItem.Builder()
-                    .setUri(url)
-                    .setLiveConfiguration(liveConfig)
-                    .build()
-            } else {
-                MediaItem.fromUri(url)
-            }
-            val httpDataSourceFactory = DefaultHttpDataSource.Factory()
+            val mediaItem = MediaItem.fromUri(url)
             if (headers != null && headers.isNotEmpty()) {
-                httpDataSourceFactory.setDefaultRequestProperties(headers)
-            }
-            val dataSourceFactory = DefaultDataSource.Factory(context, httpDataSourceFactory)
-
-            val isHls = url.lowercase().contains(".m3u8") || isLive
-            val mediaSource = if (isHls) {
-                val extractorFlags = DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
-                        DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
-                val hlsExtractorFactory = DefaultHlsExtractorFactory(extractorFlags, true)
-                HlsMediaSource.Factory(dataSourceFactory)
-                    .setExtractorFactory(hlsExtractorFactory)
-                    .createMediaSource(mediaItem)
-            } else {
-                DefaultMediaSourceFactory(context)
+                val dataSourceFactory = androidx.media3.datasource.DefaultHttpDataSource.Factory()
+                    .setDefaultRequestProperties(headers)
+                val mediaSource = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(context)
                     .setDataSourceFactory(dataSourceFactory)
                     .createMediaSource(mediaItem)
+                p.setMediaSource(mediaSource)
+            } else {
+                p.setMediaItem(mediaItem)
             }
-            p.setMediaSource(mediaSource)
 
             p.repeatMode = if (shouldRepeat) Player.REPEAT_MODE_ALL else Player.REPEAT_MODE_OFF
             p.volume = if (isMuted) 0f else currentVolume

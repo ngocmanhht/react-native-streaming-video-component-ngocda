@@ -9,7 +9,7 @@ final class AVPlayerBridge: NSObject {
   private var itemObservations: [NSKeyValueObservation] = []
   private var progressIntervalSeconds: Double = 0.5
   private var _isRepeating = false
-  private var isLive = false
+  private var _isLiveMode = false
   private var videoOutput: AVPlayerItemVideoOutput?
 
   // Store target view so we can create the layer AFTER player is ready
@@ -21,8 +21,6 @@ final class AVPlayerBridge: NSObject {
   var onBuffering: ((Bool) -> Void)?
   var onError: ((Int, String) -> Void)?
   var onEnd: (() -> Void)?
-  var onFirstVideoFrame: (() -> Void)?
-  private(set) var hasRenderedVideoFrame: Bool = false
 
   // MARK: - Setup
 
@@ -40,11 +38,9 @@ final class AVPlayerBridge: NSObject {
   func detach() {
     removeObservers()
     if let item = player?.currentItem, let output = videoOutput {
-      output.setDelegate(nil, queue: nil)
       item.remove(output)
     }
     videoOutput = nil
-    hasRenderedVideoFrame = false
     playerLayer?.removeFromSuperlayer()
     playerLayer = nil
     player = nil
@@ -85,9 +81,8 @@ final class AVPlayerBridge: NSObject {
   }
 
   func load(url: String, isLiveStream: Bool = false, headers: [String: String]? = nil) {
-    self.isLive = isLiveStream
     removeObservers()
-    hasRenderedVideoFrame = false
+    _isLiveMode = isLiveStream
     guard let u = URL(string: url) else { return }
 
     // ── AVURLAsset options ─────────────────────────────────────────────────────
@@ -105,13 +100,12 @@ final class AVPlayerBridge: NSObject {
       kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
     ]
     let output = AVPlayerItemVideoOutput(pixelBufferAttributes: outputSettings)
-    output.setDelegate(self, queue: DispatchQueue.main)
     item.add(output)
     self.videoOutput = output
 
     if isLiveStream {
-      // ── HLS live stream: cho phép buffer nhỏ (0.5s) và không chờ stall để hỗ trợ playlist ngắn
-      item.preferredForwardBufferDuration = 0.5
+      // ── HLS live stream: ưu tiên phát ngay, tránh kẹt waitingToMinimizeStalling
+      item.preferredForwardBufferDuration = 1.0
     } else {
       // ── MP4 / VOD: optimise for smooth, stall-free playback
       item.preferredForwardBufferDuration = 10.0
@@ -138,7 +132,13 @@ final class AVPlayerBridge: NSObject {
 
   // MARK: - Controls
 
-  func play()  { player?.play() }
+  func play() {
+    if _isLiveMode {
+      player?.playImmediately(atRate: 1.0)
+    } else {
+      player?.play()
+    }
+  }
   func pause() { player?.pause() }
   func stop()  {
     player?.pause()
@@ -203,15 +203,26 @@ final class AVPlayerBridge: NSObject {
       }
     }
 
-    // Buffering state
-    let bufObs = item.observe(\.isPlaybackLikelyToKeepUp, options: [.new]) { [weak self] item, _ in
+    // Buffering state: only report buffering=true when buffer is actually empty,
+    // and clear buffering as soon as playback is likely to keep up.
+    let emptyObs = item.observe(\.isPlaybackBufferEmpty, options: [.new]) { [weak self] item, _ in
       DispatchQueue.main.async {
-        print("[AVPlayer] isPlaybackLikelyToKeepUp: \(item.isPlaybackLikelyToKeepUp), isPlaybackBufferEmpty: \(item.isPlaybackBufferEmpty)")
-        self?.onBuffering?(!item.isPlaybackLikelyToKeepUp)
+        if item.isPlaybackBufferEmpty {
+          self?.onBuffering?(true)
+        } else if item.isPlaybackLikelyToKeepUp {
+          self?.onBuffering?(false)
+        }
+      }
+    }
+    let keepUpObs = item.observe(\.isPlaybackLikelyToKeepUp, options: [.new]) { [weak self] item, _ in
+      if item.isPlaybackLikelyToKeepUp {
+        DispatchQueue.main.async {
+          self?.onBuffering?(false)
+        }
       }
     }
 
-    itemObservations = [statusObs, bufObs]
+    itemObservations = [statusObs, emptyObs, keepUpObs]
 
     // End-of-item notification
     NotificationCenter.default.addObserver(
@@ -244,7 +255,10 @@ final class AVPlayerBridge: NSObject {
     guard let item = notification.object as? AVPlayerItem,
           let event = item.errorLog()?.events.last else { return }
     print("❌ [AVPlayer ErrorLog] HTTP Status: \(event.errorStatusCode) | URI: \(event.uri ?? "nil") | Comment: \(event.errorComment ?? "nil") | Domain: \(event.errorDomain)")
-    if event.errorStatusCode >= 400 {
+    // Only fail immediately on unrecoverable HTTP errors (401/403/410/501);
+    // transient segment errors (404/500/502/503/504) are retried by AVPlayer or caught by timeout/status == .failed.
+    let fatalHttpCodes: Set<Int> = [401, 403, 410, 501]
+    if fatalHttpCodes.contains(event.errorStatusCode) {
       DispatchQueue.main.async { [weak self] in
         self?.onError?(event.errorStatusCode, event.errorComment ?? "HTTP Error \(event.errorStatusCode)")
       }
@@ -284,7 +298,6 @@ final class AVPlayerBridge: NSObject {
   @objc private func playerItemDidEnd() {
     DispatchQueue.main.async { [weak self] in
       guard let self = self else { return }
-      if self.isLive { return }
       if self._isRepeating {
         self.player?.seek(to: .zero)
         self.player?.play()
@@ -409,17 +422,5 @@ final class AVPlayerBridge: NSObject {
     playerLayer = nil
     player = nil
     targetView = nil
-  }
-}
-
-// MARK: - AVPlayerItemOutputPullDelegate
-extension AVPlayerBridge: AVPlayerItemOutputPullDelegate {
-  func outputMediaDataWillChange(_ sender: AVPlayerItemOutput) {
-    if !hasRenderedVideoFrame {
-      hasRenderedVideoFrame = true
-      DispatchQueue.main.async { [weak self] in
-        self?.onFirstVideoFrame?()
-      }
-    }
   }
 }

@@ -132,13 +132,22 @@ export function useVideoPlayer(options: UseVideoPlayerOptions = {}) {
 
   const onProgress = useCallback(
     (e: ProgressEvent) =>
-      setState(prev => ({
-        ...prev,
-        currentTime: e.currentTime,
-        duration: e.duration,
-        isBuffering: false,
-        playbackState: prev.paused ? 'paused' : 'playing',
-      })),
+      setState(prev => {
+        const shouldClearBuffering =
+          e.currentTime > 0 &&
+          (prev.isBuffering || prev.playbackState === 'buffering' || prev.playbackState === 'loading')
+        return {
+          ...prev,
+          currentTime: e.currentTime,
+          duration: e.duration,
+          ...(shouldClearBuffering
+            ? {
+                isBuffering: false,
+                playbackState: prev.paused ? prev.playbackState : 'playing',
+              }
+            : {}),
+        }
+      }),
     [],
   )
 

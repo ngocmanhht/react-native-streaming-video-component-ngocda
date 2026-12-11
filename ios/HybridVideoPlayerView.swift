@@ -51,17 +51,51 @@ class HybridVideoPlayerView: HybridVideoPlayerViewSpec {
     avFallbackWorkItem = nil
   }
 
+  // MARK: - Prop batching
+
+  private var isBatchUpdating = false
+  private var needsReload = false
+  private var needsPauseSync = false
+
+  func beforeUpdate() {
+    isBatchUpdating = true
+    needsReload = false
+    needsPauseSync = false
+  }
+
+  func afterUpdate() {
+    isBatchUpdating = false
+    let shouldReload = needsReload
+    let shouldSyncPause = needsPauseSync
+    needsReload = false
+    needsPauseSync = false
+
+    if shouldReload {
+      DispatchQueue.main.async { [weak self] in
+        guard let self = self else { return }
+        if self.url.isEmpty {
+          self.avBridge?.stop()
+          self.vlcBridge?.stop()
+          for subview in self.containerView.subviews {
+            subview.removeFromSuperview()
+          }
+          self.onStateChange?(.idle)
+        } else {
+          self.reloadPlayer()
+        }
+      }
+    } else if shouldSyncPause {
+      DispatchQueue.main.async { [weak self] in
+        guard let self = self else { return }
+        self.paused ? self.activePause() : self.activePlay()
+      }
+    }
+  }
+
   // MARK: - Init
 
   override init() {
     super.init()
-    DispatchQueue.main.async { [weak self] in
-      guard let self = self else { return }
-      // If a URL was set before main-thread initialization completed, load it now
-      if !self.url.isEmpty {
-        self.reloadPlayer()
-      }
-    }
   }
 
   // MARK: - Props
@@ -71,6 +105,10 @@ class HybridVideoPlayerView: HybridVideoPlayerViewSpec {
       guard url != oldValue else { return }
       retryCount = 0
       reconnectWorkItem?.cancel()
+      if isBatchUpdating {
+        needsReload = true
+        return
+      }
       DispatchQueue.main.async { [weak self] in
         guard let self = self else { return }
         if self.url.isEmpty {
@@ -90,6 +128,10 @@ class HybridVideoPlayerView: HybridVideoPlayerViewSpec {
   var streamProtocol: StreamProtocol = .hls {
     didSet {
       guard streamProtocol != oldValue else { return }
+      if isBatchUpdating {
+        needsReload = true
+        return
+      }
       DispatchQueue.main.async { [weak self] in
         self?.reloadPlayer()
       }
@@ -99,6 +141,10 @@ class HybridVideoPlayerView: HybridVideoPlayerViewSpec {
   var paused: Bool = false {
     didSet {
       guard paused != oldValue else { return }
+      if isBatchUpdating {
+        needsPauseSync = true
+        return
+      }
       DispatchQueue.main.async { [weak self] in
         guard let self = self else { return }
         self.paused ? self.activePause() : self.activePlay()
@@ -159,6 +205,10 @@ class HybridVideoPlayerView: HybridVideoPlayerViewSpec {
   var isLive: Bool = false {
     didSet {
       guard isLive != oldValue else { return }
+      if isBatchUpdating {
+        needsReload = true
+        return
+      }
       DispatchQueue.main.async { [weak self] in
         self?.reloadPlayer()
       }
@@ -168,6 +218,10 @@ class HybridVideoPlayerView: HybridVideoPlayerViewSpec {
   var headers: Dictionary<String, String>? = nil {
     didSet {
       guard headers != oldValue else { return }
+      if isBatchUpdating {
+        needsReload = true
+        return
+      }
       DispatchQueue.main.async { [weak self] in
         self?.reloadPlayer()
       }
@@ -218,9 +272,6 @@ class HybridVideoPlayerView: HybridVideoPlayerViewSpec {
 
   // MARK: - Player lifecycle
 
-  // Cache URLs known to contain H.265 / HEVC in MPEG-TS so subsequent loads directly use VLC
-  private static var h265UrlCache = Set<String>()
-
   /// True when RTSP stream was stopped (pause or error) and needs URL reload on next play.
   private var _rtspNeedsReconnect = false
 
@@ -240,17 +291,8 @@ class HybridVideoPlayerView: HybridVideoPlayerViewSpec {
     }
 
     cancelAVFallbackTimer()
-    if HybridVideoPlayerView.h265UrlCache.contains(url) {
-      useVlcFallback = true
-    } else {
-      useVlcFallback = false
-    }
+    useVlcFallback = false
     onStateChange?(.loading)
-
-    if useVlcFallback {
-      loadVlc()
-      return
-    }
 
     switch activeProtocol {
     case .hls, .mp4:
@@ -278,39 +320,11 @@ class HybridVideoPlayerView: HybridVideoPlayerViewSpec {
       avBridge?.play()
     }
 
-    // Pre-flight check for HLS streams: Apple AVPlayer CANNOT decode H.265/HEVC in MPEG-TS (.ts).
-    // If the master playlist specifies HEVC (hvc1/hev1) without fMP4 (EXT-X-MAP or .m4s), switch to VLC immediately!
-    let lowerUrl = url.lowercased()
-    if (activeProtocol == .hls || lowerUrl.contains(".m3u8")), let playlistUrl = URL(string: url) {
-      var request = URLRequest(url: playlistUrl)
-      request.timeoutInterval = 2.5
-      self.headers?.forEach { request.setValue($1, forHTTPHeaderField: $0) }
-
-      URLSession.shared.dataTask(with: request) { [weak self] data, _, _ in
-        guard let self = self, let data = data, let text = String(data: data, encoding: .utf8) else { return }
-        let isHevc = text.localizedCaseInsensitiveContains("hvc1") || text.localizedCaseInsensitiveContains("hev1")
-        let isFmp4 = text.localizedCaseInsensitiveContains("EXT-X-MAP") || text.localizedCaseInsensitiveContains(".m4s")
-        if isHevc && !isFmp4 {
-          HybridVideoPlayerView.h265UrlCache.insert(playlistUrl.absoluteString)
-          DispatchQueue.main.async {
-            guard !self.useVlcFallback, (self.activeProtocol == .hls || self.activeProtocol == .mp4) else { return }
-            print("StreamingVideo: HLS stream uses H.265/HEVC in MPEG-TS (unsupported by AVPlayer). Switching to VLC immediately.")
-            self.cancelAVFallbackTimer()
-            self.useVlcFallback = true
-            self.loadVlc()
-          }
-        }
-      }.resume()
-    }
-
     let workItem = DispatchWorkItem { [weak self] in
       guard let self = self, !self.paused, (self.activeProtocol == .hls || self.activeProtocol == .mp4), !self.useVlcFallback else { return }
-      if !(self.avBridge?.hasRenderedVideoFrame ?? false) {
-        print("StreamingVideo: AVPlayer produced no video frames within 3.5s (likely unsupported H.265 in TS), falling back to VLC")
-        HybridVideoPlayerView.h265UrlCache.insert(self.url)
-        self.useVlcFallback = true
-        self.loadVlc()
-      }
+      print("StreamingVideo: AVPlayer timeout waiting for playback, falling back to VLC")
+      self.useVlcFallback = true
+      self.loadVlc()
     }
     avFallbackWorkItem = workItem
     DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: workItem)
@@ -331,11 +345,6 @@ class HybridVideoPlayerView: HybridVideoPlayerViewSpec {
     vlcBridge?.attach(to: containerView)
     vlcBridge?.load(url: url, headers: headers)
     if !paused { vlcBridge?.play() }
-
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-      guard let self = self else { return }
-      self.vlcBridge?.updateLayout(bounds: self.containerView.bounds)
-    }
   }
 
   private func activePlay() {
@@ -521,16 +530,9 @@ class HybridVideoPlayerView: HybridVideoPlayerViewSpec {
   // MARK: - Bridge bindings
 
   private func bindAVBridge() {
-    avBridge?.onFirstVideoFrame = { [weak self] in
-      guard let self = self else { return }
-      print("StreamingVideo: AVPlayer rendered first video frame successfully")
-      self.cancelAVFallbackTimer()
-    }
     avBridge?.onReady = { [weak self] duration, size in
       guard let self = self else { return }
-      if self.avBridge?.hasRenderedVideoFrame == true {
-        self.cancelAVFallbackTimer()
-      }
+      self.cancelAVFallbackTimer()
       self.retryCount = 0
       self.onReady?(.init(
         duration: duration,
@@ -544,9 +546,7 @@ class HybridVideoPlayerView: HybridVideoPlayerViewSpec {
     }
     avBridge?.onProgress = { [weak self] current, total, playable in
       guard let self = self else { return }
-      if self.avBridge?.hasRenderedVideoFrame == true {
-        self.cancelAVFallbackTimer()
-      }
+      self.cancelAVFallbackTimer()
       self.onProgress?(.init(currentTime: current, duration: total, playableDuration: playable))
     }
     avBridge?.onBuffering = { [weak self] isBuffering in
@@ -573,13 +573,8 @@ class HybridVideoPlayerView: HybridVideoPlayerViewSpec {
       }
     }
     avBridge?.onEnd = { [weak self] in
-      guard let self = self else { return }
-      if self.isLive {
-        // Live stream doesn't end – it awaits the next chunk
-        return
-      }
-      self.onEnd?()
-      self.onStateChange?(.ended)
+      self?.onEnd?()
+      self?.onStateChange?(.ended)
     }
   }
 
@@ -587,26 +582,18 @@ class HybridVideoPlayerView: HybridVideoPlayerViewSpec {
     vlcBridge?.onReady = { [weak self] duration, _ in
       guard let self = self else { return }
       self.retryCount = 0
-      self.vlcBridge?.updateLayout(bounds: self.containerView.bounds)
-      self.onBuffering?(false)
       self.onReady?(.init(
         duration: duration,
         naturalSize: .init(width: 0, height: 0)
       ))
       self.onStateChange?(.ready)
       if !self.paused {
+        self.vlcBridge?.play()
         self.onStateChange?(.playing)
       }
     }
     vlcBridge?.onProgress = { [weak self] current, total, _ in
-      guard let self = self else { return }
-      self.cancelAVFallbackTimer()
-      self.vlcBridge?.updateLayout(bounds: self.containerView.bounds)
-      self.onBuffering?(false)
-      if !self.paused {
-        self.onStateChange?(.playing)
-      }
-      self.onProgress?(.init(currentTime: current, duration: total, playableDuration: 0))
+      self?.onProgress?(.init(currentTime: current, duration: total, playableDuration: 0))
     }
     vlcBridge?.onBuffering = { [weak self] isBuffering in
       guard let self = self else { return }
@@ -619,8 +606,11 @@ class HybridVideoPlayerView: HybridVideoPlayerViewSpec {
     }
     vlcBridge?.onError = { [weak self] code, message in
       guard let self = self else { return }
-      self.onError?(.init(code: Double(code), message: message, streamProtocol: self.activeProtocol, nativeError: nil, recoverable: true))
-      if self.activeProtocol == .rtsp || self.activeProtocol == .rtmp || self.activeProtocol == .hls {
+      // For HLS (including when falling back from AVPlayer to VLC), emit error immediately
+      // so JS can switch to CMAF/RTSP without waiting through 5 reconnect cycles.
+      let shouldReconnect = (self.activeProtocol == .rtsp || self.activeProtocol == .rtmp) && !self.useVlcFallback
+      self.onError?(.init(code: Double(code), message: message, streamProtocol: self.activeProtocol, nativeError: nil, recoverable: shouldReconnect))
+      if shouldReconnect {
         self.scheduleReconnect()
       } else {
         self.onStateChange?(.error)
@@ -628,15 +618,15 @@ class HybridVideoPlayerView: HybridVideoPlayerViewSpec {
     }
     vlcBridge?.onEnd = { [weak self] in
       guard let self = self else { return }
-      if self.isLive {
-        // Live stream doesn't end – it awaits the next chunk
-        return
-      }
-      if (self.activeProtocol == .rtsp || self.activeProtocol == .rtmp || self.activeProtocol == .hls) && self.paused {
+      if self.activeProtocol == .rtsp || self.activeProtocol == .rtmp || self.activeProtocol == .hls {
         self._rtspNeedsReconnect = true
       }
       self.onEnd?()
-      self.onStateChange?(.ended)
+      if (self.activeProtocol == .rtsp || self.activeProtocol == .rtmp) && !self.paused {
+        self.scheduleReconnect()
+      } else {
+        self.onStateChange?(.ended)
+      }
     }
   }
 
@@ -653,12 +643,13 @@ class HybridVideoPlayerView: HybridVideoPlayerViewSpec {
   // MARK: - Deinit (Memory leak prevention)
 
   deinit {
+    avFallbackWorkItem?.cancel()
     reconnectWorkItem?.cancel()
     let av = avBridge
     let vlc = vlcBridge
     DispatchQueue.main.async {
-      av?.stop()
-      vlc?.stop()
+      av?.detach()
+      vlc?.detach()
     }
   }
 }

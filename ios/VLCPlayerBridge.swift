@@ -8,6 +8,7 @@ final class VLCPlayerBridge: NSObject, VLCMediaPlayerDelegate {
   private(set) var player = VLCMediaPlayer()
   private weak var containerView: UIView?
   private var _isRepeating = false
+  private var _hasStartedPlaying = false
 
   var onReady: ((Double, CGSize) -> Void)?
   var onProgress: ((Double, Double, CGSize) -> Void)?
@@ -69,6 +70,7 @@ final class VLCPlayerBridge: NSObject, VLCMediaPlayerDelegate {
   }
 
   func load(url: String, options: [String] = [], headers: [String: String]? = nil) {
+    _hasStartedPlaying = false
     player.stop()
     player.media = nil
 
@@ -77,35 +79,13 @@ final class VLCPlayerBridge: NSObject, VLCMediaPlayerDelegate {
 
     let media = VLCMedia(url: u)
     
-    let lowerUrl = cleanUrlString.lowercased()
-    let isHls = lowerUrl.contains(".m3u8")
-    let isRtsp = lowerUrl.hasPrefix("rtsp://")
-
-    if isHls {
-      // 💡 Cho luồng HLS live:
-      media.addOption(":network-caching=2000")
-      media.addOption(":live-caching=2000")
-      media.addOption(":file-caching=2000")
-      media.addOption(":avcodec-threads=0")
-      media.addOption(":drop-late-frames")
-      media.addOption(":skip-frames")
-    } else if isRtsp {
+    if cleanUrlString.lowercased().hasPrefix("rtsp://") {
       media.addOption(":rtsp-tcp")
-      media.addOption(":network-caching=2000")
-      media.addOption(":live-caching=2000")
-      media.addOption(":rtsp-caching=2000")
-      media.addOption(":clock-jitter=500")
-      media.addOption(":clock-synchro=0")
-      media.addOption(":avcodec-threads=0")
-      media.addOption(":drop-late-frames")
-      media.addOption(":skip-frames")
-    } else {
-      media.addOption(":network-caching=2000")
-      media.addOption(":live-caching=2000")
-      media.addOption(":avcodec-threads=0")
-      media.addOption(":drop-late-frames")
-      media.addOption(":skip-frames")
+      media.addOption(":rtsp-caching=3000")
     }
+    media.addOption(":network-caching=3000") // 💡 Tăng lên 3000ms
+    media.addOption(":clock-jitter=0")
+    media.addOption(":clock-synchro=0")
 
     if let h = headers {
       for (key, value) in h {
@@ -119,8 +99,6 @@ final class VLCPlayerBridge: NSObject, VLCMediaPlayerDelegate {
 
     #if targetEnvironment(simulator)
     media.addOption(":avcodec-hw=none")
-    #else
-    media.addOption(":avcodec-hw=any")
     #endif
 
     player.media = media
@@ -130,6 +108,7 @@ final class VLCPlayerBridge: NSObject, VLCMediaPlayerDelegate {
   func pause()  { player.pause() }
 
   func stop() {
+    _hasStartedPlaying = false
     player.stop()
     // Nil out media to free native network buffers immediately
     player.media = nil
@@ -165,20 +144,23 @@ final class VLCPlayerBridge: NSObject, VLCMediaPlayerDelegate {
   func mediaPlayerStateChanged(_ aNotification: Notification) {
     switch player.state {
     case .opening:
-      onBuffering?(true)
-    case .playing:
-      if let bounds = containerView?.bounds, bounds.width > 0, bounds.height > 0 {
-        updateLayout(bounds: bounds)
+      if !_hasStartedPlaying {
+        onBuffering?(true)
       }
+    case .playing:
+      _hasStartedPlaying = true
       onBuffering?(false)
       onReady?(duration, .zero)
     case .buffering:
-      onBuffering?(true)
+      // MobileVLCKit emits .buffering repeatedly during normal live playback;
+      // only show spinner before initial playback starts.
+      if !_hasStartedPlaying {
+        onBuffering?(true)
+      }
     case .error:
-      onBuffering?(false)
+      _hasStartedPlaying = false
       onError?(-1, "VLCPlayer stream error")
-    case .ended:
-      onBuffering?(false)
+    case .ended, .stopped:
       if _isRepeating {
         // Seek to beginning and replay
         player.time = VLCTime(int: 0)
@@ -186,19 +168,11 @@ final class VLCPlayerBridge: NSObject, VLCMediaPlayerDelegate {
       } else {
         onEnd?()
       }
-    case .stopped:
-      // Internal stop during load/reset/stop. Must NOT invoke onEnd?() because
-      // in React Native onEnd sets { paused: true } and triggers pause!
-      break
     default: break
     }
   }
 
   func mediaPlayerTimeChanged(_ aNotification: Notification) {
-    onBuffering?(false)
-    if let bounds = containerView?.bounds, bounds.width > 0, bounds.height > 0 {
-      updateLayout(bounds: bounds)
-    }
     onProgress?(currentTime, duration, .zero)
   }
 

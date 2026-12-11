@@ -382,9 +382,6 @@ class HybridVideoPlayerView(private val ctx: ReactContext)
     // ── Bridge bindings ──────────────────────────────────────────────────────
 
     private fun bindExo() {
-        exo.onFirstFrameRendered = {
-            Log.d("StreamingVideo", "ExoPlayer rendered first video frame")
-        }
         exo.onReady = { dur ->
             retryCount = 0
             Log.d("StreamingVideo", "ExoPlayer onReady: durationMs=$dur")
@@ -420,10 +417,13 @@ class HybridVideoPlayerView(private val ctx: ReactContext)
         }
         exo.onError = { code, msg ->
             Log.e("StreamingVideo", "ExoPlayer onError: code=$code, msg=$msg")
-            onError?.invoke(ErrorEvent(code.toDouble(), msg, activeProtocol, null, false))
-            if (isLive) {
-                scheduleReconnect()
+            // If HLS or MP4 fails on ExoPlayer, fall back to VLC
+            if ((activeProtocol == StreamProtocol.HLS || activeProtocol == StreamProtocol.MP4) && !useVlcFallback) {
+                Log.d("StreamingVideo", "ExoPlayer failed -> falling back to VLC")
+                useVlcFallback = true
+                loadVlc()
             } else {
+                onError?.invoke(ErrorEvent(code.toDouble(), msg, activeProtocol, null, false))
                 onStateChange?.invoke(PlaybackState.ERROR)
             }
         }
@@ -432,20 +432,16 @@ class HybridVideoPlayerView(private val ctx: ReactContext)
     private fun bindVlc() {
         vlc.onReady = { dur ->
             retryCount = 0
-            onBuffering?.invoke(false)
             Log.d("StreamingVideo", "VlcPlayer onReady: durationMs=$dur")
             onReady?.invoke(ReadyEvent(if (dur < 0) -1.0 else dur / 1000.0, NaturalSize(0.0, 0.0)))
             onStateChange?.invoke(PlaybackState.READY)
             // Async-safe auto-play
             if (!paused) {
+                vlc.play()
                 onStateChange?.invoke(PlaybackState.PLAYING)
             }
         }
         vlc.onProgress = { cur, dur ->
-            onBuffering?.invoke(false)
-            if (!paused) {
-                onStateChange?.invoke(PlaybackState.PLAYING)
-            }
             onProgress?.invoke(ProgressEvent(cur / 1000.0, if (dur < 0) -1.0 else dur / 1000.0, 0.0))
         }
         vlc.onBuffering = { b ->
